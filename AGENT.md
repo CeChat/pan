@@ -25,7 +25,7 @@ Pan 面向**通用 4 核 CPU、单请求无批处理（`batch=1`）**实时翻�
   2. `enable_qat()` 调用后权重绑定指针不被打断（`assert self.lm_head.weight is self.embed.weight` 恒成立）；
   3. 伪量化采用按输出通道对称 INT8（`[-127, 127]`）+ STE 直通估计（`fake_quant_per_channel_int8`）。
 - **[INV-ARCH-04] 深层数值稳定性**：深瘦编码器残差分支 **MUST** 保留 DeepNorm 缩放 `res_scale = 1.0 / math.sqrt(2.0 * cfg.enc_layers)`；敏感算子（`RMSNorm` 内部归约、CTC `log_softmax`）**MUST** 保持 FP32 数值路径，严禁在训练循环中忽略非有限损失（`torch.isfinite(loss)` 失败须立即抛出异常）。
-- **[INV-DEP-01] 最小核心依赖原则**：`requirements.txt` 仅允许 `torch>=2.2.0` 与 `numpy>=1.26.0` 作为强依赖。`sentencepiece`、`openai`、`sacrebleu`、`unbabel-comet` **MUST** 保持可选惰性导入，并在缺失时提供可用的零依赖回退（`ByteLevelTokenizer`、标准库 `urllib`、`ChrFMBRReranker`）。
+- **[INV-DEP-01] 最小核心依赖原则**：`requirements.txt` 仅允许 `torch>=2.2.0` 与 `numpy>=1.26.0` 作为强依赖。`sentencepiece`、`datasets`、`openai`、`sacrebleu`、`unbabel-comet` **MUST** 保持可选惰性导入，并在缺失时提供可用的零依赖回退（`ByteLevelTokenizer`、内置合成/离线 `--dry_run`、标准库 `urllib`、`ChrFMBRReranker`）。
 
 ---
 
@@ -37,11 +37,15 @@ Pan 面向**通用 4 核 CPU、单请求无批处理（`batch=1`）**实时翻�
 | :--- | :--- | :--- |
 | `model.py` | Pan 核心模型库：Per-Channel INT8 QAT（`QATLinear`）、基础算子（`RMSNorm`/`RoPE`/`SwiGLU`/`MHA`/`SSRU`）、`NMTConfig`、`DeepThinNMT`（支持 `ssru`/`ctc`/`ctc_refine` 与 `--share_enc_layers`）及参数统计工具。 | 整个仓库的**唯一权威模型实现**；严禁引入第三方非 PyTorch 依赖。 |
 | `train.py` | 正式训练与冒烟入口：`--mode smoke`（合成重排收敛验证）与 `--mode train`（TSV/JSONL 平行语料训练）；内置 `ByteLevelTokenizer` / `SentencePieceWrapper`、`LengthBucketSampler`、Cosine Warmup、Label Smoothing、Grad Accum、EMA、AMP（CUDA BF16/FP16 + CPU BF16）、QAT 与原子化 Checkpoint 续训。 | 必须直接导入同目录 `model.py`；保存 Checkpoint 须通过临时文件 `.pt.tmp` 原子替换。 |
+| `prepare_corpus.py` | 源语料清洗、归一化去重与长度分层抽样工具：支持本地 TXT/TSV/JSONL 与 HuggingFace `datasets` 流式拉取（`--hf_dataset`/`--hf_streaming`），输出标准 TSV 供 `distill_pipeline.py` 使用，内置零网络依赖 `--dry_run` 离线仿真。 | `datasets` 必须惰性导入；`--dry_run` 须在无外网与零可选依赖环境下退出码 `0`。 |
+| `train_spm.py` | 16k 共享 SentencePiece 词表训练与契约校验器：从双语 TSV 或单语 TXT 训练联合 Unigram/BPE 词表（默认 `vocab_size=16384`, `character_coverage=0.9995`, `--byte_fallback`, `--split_digits`），强制校验 `pad=0, bos=1, eos=2, unk=3` 与 `NMTConfig` 一致，支持 `--dry_run` 导出训练配置 JSON。 | `sentencepiece` 必须惰性导入；严禁破坏 `[INV-ARCH-02]` 的特殊 Token ID 顺序。 |
 | `distill_pipeline.py` | 序列级 LLM 蒸馏管线：OpenAI 兼容并发客户端（SDK + `urllib` 回退）、多句 JSON 打包（`--batch_sentences`）、RPM 限速、启发式清洗过滤（空/标点/源句拷贝/语种感知长度比/n-gram 循环）、可插拔 MBR/QE 重排（`ChrFMBRReranker`/`CometKiwiScorer`/`HybridMBRCometReranker`）、JSONL 增量续传与 `--dry_run` 离线仿真。 | 保持无外部依赖即可跑通 `--dry_run`；API 批量 JSON 解析失败必须安全回退逐句调用。 |
+| `eval.py` | 统一质量与 `batch=1` CPU 延迟评测入口：加载 `train.py` Checkpoint（支持 `--use_ema`、`--spm_model`、`--shortlist`、`--int8`），支持本地 `--input_tsv` 或 `--flores200`（`--flores_split`/`--src_lang`/`--tgt_lang`），计算 BLEU/chrF++/可选 `--comet` 与端侧吞吐并导出 `--report_json`，内置 16 条 EN-ZH `--dry_run`。 | `sacrebleu` / `datasets` / `unbabel-comet` 必须惰性导入；必须直接复用 `model.py`。 |
 | `shortlist_and_quant.py` | 离线词法 Shortlist 构建器（`pmi_cond`/`cond_prob`/`dice`、压缩 JSON 导出、覆盖率评估）+ 动态 INT8 量化导出与 `batch=1` 多深度（`6/8/10/12L`）CPU 延迟扫描器。 | 动态加载顺序优先本地 `model.py`，次选 `deep_thin_nmt_poc.py`；不破坏 `BenchRow` Markdown 基准输出格式。 |
+| `run_ab_experiment.sh` | 三路解码器 A/B/C 淘汰赛一键编排脚本（`set -euo pipefail`）：支持 `--smoke`（本地 2 核 CPU 极速闭环冒烟）与默认正式模式（Colab T4/L4 固定 `10L Enc, d=256, d_ff=512` 依次跑完 `ssru`/`ctc`/`ctc_refine` 基础训练 + QAT 微调 + `eval.py` 统一评测与汇总表）。 | 保持可执行权限（`chmod +x`）；正式模式仅通过环境变量接收路径与超参，严禁硬编码凭证或私有路径。 |
 | `deep_thin_nmt_poc.py` | 单文件零依赖 PoC 原型（仅依赖 `torch`），用于独立复现合成重排收敛与 `ssru` vs `ctc` 动态 INT8 基准对比。 | 保持单文件自包含、不依赖同目录其他 `.py` 文件，作为轻量化对照基准保留。 |
-| `requirements.txt` | 依赖声明：核心最小依赖（`torch>=2.2.0`, `numpy>=1.26.0`）与注释化的可选依赖分组。 | 未经明确批准，禁止将可选依赖提升为无条件强依赖。 |
-| `README.md` | 项目总览、架构对比表、快速上手命令、Colab 训练命令与实测基准数据表。 | 须与 CLI 参数、默认超参及实测数据严格同步。 |
+| `requirements.txt` | 依赖声明：核心最小依赖（`torch>=2.2.0`, `numpy>=1.26.0`）与注释化的可选依赖分组（`sentencepiece`、`datasets`、`openai`、`sacrebleu`、`unbabel-comet`）。 | 未经明确批准，禁止将可选依赖提升为无条件强依赖。 |
+| `README.md` | 项目总览、架构对比表、一条龙实战闭环命令、Colab 训练命令与实测基准数据表。 | 须与 CLI 参数、默认超参及实测数据严格同步；不得删减已有实测基准数字与 Mermaid 图。 |
 | `docs/ARCHITECTURE.md` | 深度技术架构白皮书：Deep & Thin 拓扑、SIMD/Cache 对齐、GEMM vs GEMV、L2 驻留、解码器取舍、蒸馏与 QAT 原理。 | 架构设计或默认配置变更时须同步修订。 |
 | `docs/ROADMAP.md` | Phase 1–4 研发路线图与各阶段量化退出门槛（直至原生 Go/C++/WASM SIMD 引擎）。 | 阶段里程碑状态或退出指标变更时更新。 |
 
@@ -58,7 +62,7 @@ Pan 面向**通用 4 核 CPU、单请求无批处理（`batch=1`）**实时翻�
      - `encode(src_ids, src_mask=None) -> Tensor`
      - `forward(src_ids, tgt_in_ids=None, src_mask=None)`（`ssru`/`ctc` 返回 logits；`ctc_refine` 返回 `(logits1, logits2)`）
      - `forward_ssru` / `forward_ctc` / `forward_ctc_refine`
-     - `translate_ssru_greedy(src_ids, max_new_tokens=64, shortlist_ids=None) -> Tuple[List[int], float, float]`（返回 `(out_tokens, t_enc_sec, t_dec_sec)`，供 `shortlist_and_quant.py` 直接调用）
+     - `translate_ssru_greedy(src_ids, max_new_tokens=64, shortlist_ids=None) -> Tuple[List[int], float, float]`（返回 `(out_tokens, t_enc_sec, t_dec_sec)`，供 `shortlist_and_quant.py` 与 `eval.py` 直接调用）
      - `translate_ctc_greedy(src_ids) -> Tuple[List[int], float, float]`
      - `translate_ctc_refine_greedy(src_ids) -> Tuple[List[int], float, float]`
      - `translate_greedy(src_ids, max_new_tokens=64, shortlist_ids=None) -> Tuple[List[int], float, float]`
@@ -72,22 +76,33 @@ Pan 面向**通用 4 核 CPU、单请求无批处理（`batch=1`）**实时翻�
    - `BaseTeacher`（`generate`, `generate_batch`）、`CandidateReranker`（`score_candidates`, `select_best`）、`DistillationPipeline.run(samples, checkpoint_jsonl=None, resume=False)`。
    - `LexicalShortlistBuilder`：`fit`、`build_sentence_shortlist(src_ids, max_size=None, exclude_ids=())`、`evaluate_coverage`、`save_json`、`load_json`。
 
+4. **数据准备、词表、评测与编排脚本契约**：
+   - `prepare_corpus.py`：**MUST** 支持 `--dry_run` 与 `--output <tsv>`，输出标准 UTF-8 TSV 供 `distill_pipeline.py` 直接消费。
+   - `train_spm.py`：**MUST** 支持 `--input`、`--model_prefix`、`--vocab_size`、`--dry_run`，并强制校验 `pad_id=0, bos_id=1, eos_id=2, unk_id=3` 与 `NMTConfig` 对齐。
+   - `eval.py`：**MUST** 支持 `--dry_run --int8`、`--decoder`、`--checkpoint`、`--use_ema`、`--spm_model`、`--input_tsv`、`--flores200` 与 `--report_json`，直接加载 `train.py` 产出的 `best.pt`/`latest.pt`。
+   - `run_ab_experiment.sh`：**MUST** 支持 `--smoke` 与默认正式模式（环境变量契约：`DATA_TSV`、`SPM_MODEL`、`VAL_TSV`、`OUT_DIR`），正式模式固定 `10L Enc (d=256, d_ff=512)` 依次跑完 `ssru` / `ctc` / `ctc_refine` 基础训练 + QAT 微调 + `eval.py` 统一评测。
+
 ---
 
 ## 3. 标准验证与冒烟协议（Definition of Done）
 
-**每次提交或交付任务前，Agent 必须按顺序执行以下全部验证命令（或在仅修改文档时说明跳过项），全部退出码为 `0` 且满足通过标准方可视为完成。** 所有临时输出统一写入 `/tmp/pan_ci`，严禁在仓库目录残留测试产物。
+**每次提交或交付任务前，Agent 必须按顺序执行以下全部验证命令（或在仅修改文档时说明跳过项），全部退出码为 `0` 且满足通过标准方可视为完成。** 所有临时输出统一写入 `/tmp/pan_ci`（或 `/tmp/pan_ab_smoke`），严禁在仓库目录残留测试产物。
 
-### Step 1：全仓 Python 语法与字节码检查
+### Step 1：全仓 Python 语法与 Shell 脚本静态检查
 ```bash
 python3 -m py_compile \
   model.py \
   train.py \
+  prepare_corpus.py \
+  train_spm.py \
   distill_pipeline.py \
+  eval.py \
   shortlist_and_quant.py \
   deep_thin_nmt_poc.py
+
+bash -n run_ab_experiment.sh && test -x run_ab_experiment.sh
 ```
-- **通过标准**：退出码 `0`，无语法错误或警告；检查结束后确保仓库中无未清理的 `__pycache__/`。
+- **通过标准**：退出码 `0`，无语法错误或警告；`run_ab_experiment.sh` 具备可执行权限；检查结束后确保仓库中无未清理的 `__pycache__/`。
 
 ### Step 2：`train.py --mode smoke` 全分支回归（SSRU / CTC / CTC-Refine + QAT + Resume）
 ```bash
@@ -165,9 +180,31 @@ python3 shortlist_and_quant.py \
   - Shortlist Held-out Token 覆盖率保持在 `~94%` 量级，投影矩阵压缩比 `~100×`；
   - `10L SSRU` 预估 INT8 体积约 `11.01 MB`、`batch=1` 吞吐在 2–4 核常规 x86/ARM CPU 上稳定 **> 1,000 tok/s**（无明显延迟倒退）。
 
-### Step 5：工作区洁净度清理
+### Step 5：语料准备、16k 词表、统一评测与三路编排闭环冒烟
 ```bash
-rm -rf /tmp/pan_ci __pycache__
+# 5.1 语料准备离线冒烟
+python3 prepare_corpus.py --dry_run --output /tmp/pan_ci/prepared.tsv
+
+# 5.2 16k 词表契约校验（--dry_run 无需安装 sentencepiece）
+python3 train_spm.py \
+  --input /tmp/pan_ci/distilled.tsv \
+  --model_prefix /tmp/pan_ci/spm_16k \
+  --vocab_size 16384 \
+  --dry_run
+
+# 5.3 统一评测离线 INT8 冒烟
+python3 eval.py --dry_run --int8 --report_json /tmp/pan_ci/eval_dry.json
+
+# 5.4 一键三路 A/B/C 淘汰赛全链路冒烟（输出至 /tmp/pan_ci/ab_smoke）
+OUT_DIR=/tmp/pan_ci/ab_smoke ./run_ab_experiment.sh --smoke
+```
+- **通过标准**：
+  - `prepare_corpus.py --dry_run`、`train_spm.py --dry_run` 与 `eval.py --dry_run --int8` 均在无外网环境下退出码 `0`；
+  - `./run_ab_experiment.sh --smoke` 顺序跑通 Stage 1–4（语料 → 蒸馏 → `ssru`/`ctc`/`ctc_refine` QAT 冒烟训练 → INT8 对比评测汇总表）且退出码 `0`。
+
+### Step 6：工作区洁净度清理
+```bash
+rm -rf /tmp/pan_ci /tmp/pan_ab_smoke __pycache__
 git status --short
 ```
 - **通过标准**：无 `__pycache__`、无临时 `.pt`/`.tsv`/`.jsonl`/`lexical_shortlist.json` 残留在仓库目录。
@@ -189,7 +226,7 @@ git status --short
 ```bash
 export OPENAI_API_KEY="<your-key-via-env-only>"
 python3 distill_pipeline.py \
-  --input data/mono_en.jsonl \
+  --input data/mono_en.tsv \
   --output_tsv data/distilled_en_zh.tsv \
   --output_jsonl data/distilled_en_zh.jsonl \
   --resume \
@@ -216,6 +253,7 @@ python3 distill_pipeline.py \
     --save_dir /content/drive/MyDrive/pan/ckpts/ssru_10l --save_every 500
   ```
 - CUDA 环境下 `train.py` 会自动选择 BF16（或 FP16 + `GradScaler`），无需额外手写混合精度补丁；两阶段 QAT 微调时，使用 `--resume <fp_best.pt> --qat --lr <lower_lr>` 在最后 10–15% 步数开启伪量化。
+- 进行三路解码器同数据对比时，优先通过 `DATA_TSV=... SPM_MODEL=... VAL_TSV=... OUT_DIR=... ./run_ab_experiment.sh` 统一编排基础训练、QAT 微调与 `eval.py` 评测，确保三路超参与数据完全一致。
 
 ### 4.3 严格安全与仓库卫生红线
 - **[SEC-01] 零凭证入库**：**严禁**将任何 API Key、GitHub PAT（`ghp_*`/`github_pat_*`）、私有网关凭证、Bearer Token、内部认证 Cookie 或含敏感 Token 的 `--extra_header` 硬编码进源代码、测试脚本、Markdown 文档、配置文件或 Git 提交历史。文档中一律使用 `<your-key>`、`https://<gateway-host>/v1` 等占位符。

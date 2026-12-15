@@ -6,8 +6,11 @@
 torch>=2.2.0
 numpy>=1.26.0
 
-# --- Optional: Production Tokenization ---
+# --- Optional: Production Tokenization (16k Shared SentencePiece BPE/Unigram) ---
 # sentencepiece>=0.2.0
+
+# --- Optional: Corpus Preparation & Benchmark Datasets (FLORES-200 / HF Sampling) ---
+# datasets>=2.19.0
 
 # --- Optional: LLM Teacher Distillation Client (OpenAI / vLLM / SGLang) ---
 # openai>=1.30.0

@@ -127,14 +127,25 @@ flowchart TB
 ### 1. 环境安装
 
 ```bash
+# 核心最小依赖（torch + numpy，即可运行全部本地冒烟、QAT 与 INT8 测速）
 pip install -r requirements.txt
+
+# 生产全链路可选依赖（16k 词表 / HF 语料与 FLORES-200 / LLM 蒸馏 / BLEU & chrF++ 评测）
+pip install sentencepiece datasets openai sacrebleu
 ```
 
 ### 2. 1 分钟本地 CPU 冒烟与 INT8 测速
 
-运行单文件零依赖 PoC，在本地 CPU 上验证合成短语重排收敛及 `1L-SSRU` vs `1-Step CTC` 生产尺寸 INT8 延迟：
+一键跑通**语料准备 → 蒸馏 → 三路解码器 QAT 冒烟训练 → INT8 统一评测**全链路（无需 GPU 与外网）：
 
 ```bash
+./run_ab_experiment.sh --smoke
+```
+
+也可以按模块单独运行单文件 PoC、模块化训练冒烟或 Shortlist / 多深度 INT8 延迟扫描：
+
+```bash
+# 单文件零依赖 PoC（合成短语重排收敛 + 10L SSRU vs CTC 动态 INT8 对比）
 python3 deep_thin_nmt_poc.py \
   --mode both \
   --decoder compare \
@@ -145,11 +156,7 @@ python3 deep_thin_nmt_poc.py \
   --vocab_size 16384 \
   --shortlist_k 128 \
   --num_threads 4
-```
 
-使用模块化训练入口执行本地冒烟（含 EMA 与 QAT），并扫描 6L/8L/10L/12L 动态 INT8 延迟与 Shortlist 压缩比：
-
-```bash
 # 模块化训练冒烟（1L-SSRU + EMA + QAT）
 python3 train.py \
   --mode smoke \
@@ -170,7 +177,50 @@ python3 shortlist_and_quant.py \
   --shortlist_k 128
 ```
 
-### 3. 多句 JSON Batch 蒸馏（OpenCode Go / Command Code / vLLM + `GLM-5.3-Flash`）
+### 3. 一条龙实战闭环（语料准备 → 16k 词表 → 批量蒸馏 → 三路 A/B/C 淘汰赛 → FLORES-200 评测）
+
+#### Step 1：源语料清洗、去重与长度分层抽样（`prepare_corpus.py`）
+
+先通过 `--dry_run` 验证本地清洗与分层抽样逻辑，再从本地文件或 HuggingFace `datasets` 生成待蒸馏源语料 TSV：
+
+```bash
+# 本地离线冒烟
+python3 prepare_corpus.py --dry_run --output /tmp/pan_prepared_dry.tsv
+
+# 从 HuggingFace 流式抽样并清洗去重（输出供 distill_pipeline.py 使用）
+python3 prepare_corpus.py \
+  --hf_dataset HuggingFaceFW/fineweb-edu \
+  --hf_config sample-10BT \
+  --hf_streaming \
+  --hf_limit 200000 \
+  --lang en \
+  --max_samples 50000 \
+  --single_col \
+  --output data/mono_en.tsv
+```
+
+#### Step 2：训练 16k 共享 SentencePiece 词表（`train_spm.py`）
+
+严格对齐 `DeepThinNMT` 特殊 Token ID 契约（`pad=0, bos=1, eos=2, unk=3`），构建 `vocab_size=16384` 双语联合词表：
+
+```bash
+# 先校验参数与 NMTConfig ID 契约（--dry_run 无需训练即可导出配置）
+python3 train_spm.py \
+  --input data/distilled_en_zh.tsv \
+  --model_prefix data/spm_16k \
+  --vocab_size 16384 \
+  --dry_run
+
+# 正式训练 16k 联合 Unigram 词表（En+Zh 推荐 character_coverage=0.9995）
+python3 train_spm.py \
+  --input data/distilled_en_zh.tsv \
+  --model_prefix data/spm_16k \
+  --vocab_size 16384 \
+  --model_type unigram \
+  --character_coverage 0.9995
+```
+
+#### Step 3：多句 JSON Batch 蒸馏（`distill_pipeline.py`）
 
 先用离线 `--dry_run` 验证清洗、chrF-MBR 重排与 TSV/JSONL 导出闭环：
 
@@ -181,11 +231,11 @@ python3 distill_pipeline.py --dry_run --batch_sentences 4 --output_jsonl work/dr
 生产蒸馏时，`distill_pipeline.py` 支持通过 OpenAI 兼容接口对接 **OpenCode Go**、**Command Code** 或本地 **vLLM / SGLang**，将 16 条源句打包为单次 JSON 请求以摊薄请求配额与延迟，并自动进行 RPM 限速与增量 JSONL 断点续传：
 
 ```bash
-export OPENAI_API_KEY="your_api_key"
+export OPENAI_API_KEY="<your_api_key>"
 
 python3 distill_pipeline.py \
-  --input data/en_monolingual.jsonl \
-  --api_base "https://your-gateway-or-vllm-endpoint/v1" \
+  --input data/mono_en.tsv \
+  --api_base "https://<gateway-host>/v1" \
   --model "glm-5.3-flash" \
   --src_lang "English" \
   --tgt_lang "Chinese" \
@@ -203,14 +253,25 @@ python3 distill_pipeline.py \
 
 > 若网关无需自定义 Header，可省略 `--extra_header`；若需更高质量估计，安装 `unbabel-comet` 后将 `--scorer` 切换为 `comet_kiwi` 或 `hybrid`。进程中断后重复执行上述命令，`--resume` 会自动跳过 `--output_jsonl` 中已完成的 `sample_id`。
 
-### 4. Colab CLI 一键 GPU 训练
+#### Step 4：Colab T4/L4 三路解码器 A/B/C 淘汰赛（`run_ab_experiment.sh`）
 
-使用 `colab run --gpu T4` 在云端 GPU 上直接启动蒸馏语料正式训练（默认启用 CUDA AMP，支持 EMA、QAT 与周期性 Checkpoint 保存）：
+固定 `10L Enc (d=256, d_ff=512)`，在同份蒸馏语料与 16k 词表上依次完成 `ssru`、`ctc`、`ctc_refine` 的基础训练 + Per-Channel INT8 QAT 微调 + `eval.py` 统一评测：
+
+```bash
+DATA_TSV=/content/drive/MyDrive/pan/distilled_en_zh.tsv \
+SPM_MODEL=/content/drive/MyDrive/pan/spm_16k.model \
+VAL_TSV=/content/drive/MyDrive/pan/valid_en_zh.tsv \
+OUT_DIR=/content/drive/MyDrive/pan/ab_exp_v1 \
+./run_ab_experiment.sh
+```
+
+若仅需单路快速训练，也可使用 `colab run --gpu T4` 直接调用 `train.py`（默认启用 CUDA AMP，支持 EMA、QAT 与周期性 Checkpoint 保存）：
 
 ```bash
 colab run --gpu T4 train.py -- \
   --mode train \
   --train_data data/distilled_en_zh.tsv \
+  --spm_model data/spm_16k.model \
   --decoder ssru \
   --enc_layers 10 \
   --dec_layers 1 \
@@ -223,17 +284,42 @@ colab run --gpu T4 train.py -- \
   --save_dir checkpoints/pan_10l_ssru
 ```
 
+#### Step 5：FLORES-200 质量与 INT8 延迟评测（`eval.py`）
+
+在本地 CPU 或验证机上对淘汰赛产出的 Checkpoint 执行统一 BLEU / chrF++ 质量评测与动态 INT8 `batch=1` 吞吐对比：
+
+```bash
+# 本地离线冒烟（16 条内置 EN-ZH 样例 + 动态 INT8）
+python3 eval.py --dry_run --int8
+
+# FLORES-200 devtest 正式评测（eng_Latn -> zho_Hans，加载 EMA + 动态 INT8）
+python3 eval.py \
+  --checkpoint /content/drive/MyDrive/pan/ab_exp_v1/ckpts/ssru_qat/best.pt \
+  --use_ema \
+  --spm_model /content/drive/MyDrive/pan/spm_16k.model \
+  --flores200 \
+  --flores_split devtest \
+  --src_lang eng_Latn \
+  --tgt_lang zho_Hans \
+  --int8 \
+  --report_json /content/drive/MyDrive/pan/ab_exp_v1/eval/ssru_flores200.json
+```
+
 ## 目录结构
 
 ```text
 pan/
-├── README.md                    # 项目总览、架构图、实测基准与快速上手
-├── AGENT.md                     # 面向 AI 编程助手的仓库约定、命令与协作指南
-├── requirements.txt             # Python 依赖（PyTorch / SentencePiece / 评测工具）
+├── README.md                    # 项目总览、架构图、实测基准与一条龙快速上手
+├── AGENT.md                     # 面向 AI 编程助手的仓库约定、契约与冒烟清单
+├── requirements.txt             # Python 依赖（核心最小依赖 + 可选分词/语料/蒸馏/评测分组）
+├── prepare_corpus.py            # 源语料清洗、归一化去重、长度分层抽样与 HF datasets 流式拉取
+├── train_spm.py                 # 16k 双语共享 SentencePiece 词表训练与 NMTConfig ID 契约校验
+├── distill_pipeline.py          # OpenAI 兼容多句 JSON Batch 蒸馏、RPM 限速、断点续传与 MBR/COMET-Kiwi 重排
 ├── model.py                     # DeepThinNMT 核心实现（ThinEncoderLayer / SSRU / CTC / 2-Step / QATLinear）
 ├── train.py                     # 训练与 QAT 入口（AMP、长度分桶、EMA、Checkpoint 续训）
-├── distill_pipeline.py          # OpenAI 兼容多句 JSON Batch 蒸馏、RPM 限速、断点续传与 MBR/COMET-Kiwi 重排
+├── eval.py                      # 统一评测入口（BLEU/chrF++/COMET、FLORES-200、动态 INT8 batch=1 延迟基准）
 ├── shortlist_and_quant.py       # 词法对齐 Shortlist 构建、动态 INT8 量化与多深度 batch=1 测速
+├── run_ab_experiment.sh         # 三路解码器 A/B/C 淘汰赛一键编排脚本（--smoke 与正式 Colab 模式）
 ├── deep_thin_nmt_poc.py         # 单文件零依赖 PoC（合成重排收敛验证 + INT8 延迟对比）
 └── docs/
     ├── ARCHITECTURE.md          # 深瘦编码器、CPU 微架构分析、解码器选型与蒸馏/QAT 设计
