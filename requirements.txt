@@ -1,0 +1,17 @@
+# ==============================================================================
+# Pan Lightweight NMT — Dependencies
+# ==============================================================================
+
+# --- Core Minimal Dependencies (Training, INT8 Quantization, Shortlist, Dry-Run) ---
+torch>=2.2.0
+numpy>=1.26.0
+
+# --- Optional: Production Tokenization ---
+# sentencepiece>=0.2.0
+
+# --- Optional: LLM Teacher Distillation Client (OpenAI / vLLM / SGLang) ---
+# openai>=1.30.0
+
+# --- Optional: Evaluation & Reference-Free QE Reranking (BLEU/chrF & COMET-Kiwi) ---
+# sacrebleu>=2.4.0
+# unbabel-comet>=2.2.0
