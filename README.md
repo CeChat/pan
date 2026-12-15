@@ -1,82 +1,140 @@
 # Pan (`CeChat/pan`)
 
-面向端侧 CPU 极速推理的新一代轻量级神经机器翻译（NMT）模型与训练管线。
+面向端侧 CPU 即时推理的新一代轻量级神经机器翻译（NMT）架构与全链路训练管线。
 
-**核心目标**：在通用 4 核 CPU、单请求无批处理（`batch=1`）条件下实现 **>1,000 tok/s** 吞吐与 **\~10–20 MB** INT8 权重体积，同时借助现代多语言 LLM 序列级蒸馏逼近大模型翻译质量。
+Pan 的工程目标明确而克制：在通用 4 核 CPU、单请求无批处理（`batch=1`）条件下实现 **>1,000 tok/s** 实时吞吐，将完整模型体积控制在 **10–20 MB（INT8）**，并通过**开源合规的多语言 LLM 序列级蒸馏**逼近大模型翻译质量，服务于浏览器扩展、本地桌面客户端及离线边缘设备。
 
-## 为什么是 Pan
+| 核心维度 | 设计目标 | 当前沙盒 2 核 CPU 实测参考 |
+| :--- | :--- | :--- |
+| **INT8 权重体积** | 10–20 MB（`V=16,384`） | **8.50–12.26 MB**（跨层共享低至 **7.88 MB**） |
+| **`batch=1` 端侧吞吐** | 4 核 CPU >1,000 tok/s | 2 核即达 **1,582.7–4,163.7 tok/s** |
+| **蒸馏数据合规性** | 仅使用开源/商用合规多语言 LLM | 支持 OpenCode Go / Command Code / vLLM + `GLM-5.3-Flash` |
+| **量化友好度** | 端到端 QAT 定型，零后训练大幅掉点 | 44 层 per-channel INT8 QAT 稳定收敛 |
 
-经典 [Bergamot](https://www.google.com/search?q=https%3A%2F%2Fbrowser.mt%2F) 证明了「深编码器 + 极浅 SSRU 解码器 + 词法 Shortlist + INT8 GEMM」在端侧翻译中的工程统治力，但其架构与训练范式停留在 2019–2021 年（Post-LN、ReLU FFN、传统 NMT 教师、离线静态量化）。
+## 为什么在 2026 年重做轻量级翻译模型
 
-Pan 继承 Bergamot「面向硬件微架构设计模型」的工程哲学，引入三项现代升级：
+2019–2021 年的 [Bergamot](https://browser.mt/) 确立了端侧翻译的经典工程范式——**深编码器 + 极浅 SSRU 解码器 + 词法 Shortlist + INT8 GEMM**。但在 2026 年的硬件与模型生态下，传统 Bergamot 管线已出现明显的代际落差：
 
-1. **深瘦现代编码器（Deep & Thin Encoder）**：以 `10–12L` 窄宽度编码器（`d_model=256`、`n_heads=8`、`d_head=32`、`d_ff=512`）替代传统 `6L × 512` 宽编码器，融合 **Pre-RMSNorm + RoPE + SwiGLU + DeepNorm 残差缩放**（可选跨层参数共享），全量权重严格对齐 64B Cache Line 与 AVX2/VNNI/NEON SIMD 宽度。
+| 演进维度 | 经典 Bergamot（2019–2021） | Pan（2026） | 工程收益 |
+| :--- | :--- | :--- | :--- |
+| **编码器微架构** | 6 层宽网络（`d=512`）、Post-LN、ReLU | **10–12 层深瘦网络**（`d=256, d_ff=512`）、Pre-RMSNorm + RoPE + SwiGLU + DeepNorm | 同样预算下更深的语义组合能力，权重严格对齐 64B Cache Line 与 SIMD 宽度 |
+| **蒸馏教师与数据** | 传统 NMT 教师 + 单路 Beam 译文 | **开源合规多语言 LLM**（如 `GLM-5.3-Flash`）多句 Batch 生成 + 启发式清洗 + **MBR / COMET-Kiwi** 重排 | 消除多模态翻译歧义，显著降低小容量学生模型的学习熵 |
+| **解码器与并行度** | 2L SSRU 自回归 | **1L-SSRU + Shortlist**（默认稳态）/ **1-Step CTC** / **2-Step CTC-Refine** | 将串行 GEMV 压缩至单层或 1–2 步整句并行 GEMM |
+| **量化工作流** | 训练后离线静态量化（PTQ） | **44 层 Per-Channel INT8 QAT** + EMA + 动态/静态导出 | 直接面向端侧 INT8 推理引擎定型，收敛更稳 |
 
-2. **LLM 教师蒸馏 + MBR 质量提纯**：使用强开源多语言 LLM 生成高流利度伪平行语料，通过启发式清洗 + **MBR / COMET-Kiwi** 重排消除多模态翻译歧义，显著降低小容量学生模型的学习熵。
+## 端到端系统架构
 
-3. **面向量化与 `batch=1` 延迟的极速解码**：提供 **1L SSRU + 词法 Shortlist**（默认稳态）、**1-Step CTC**（极致并行吞吐）与 **2-Step 极简精修**三种解码路径，并配合 **QAT（量化感知微调）** 直接面向 INT8/INT4 端侧推理引擎定型。
+Pan 将数据蒸馏、模型训练、量化压缩与端侧推理打通为一条可断点续传的闭环流水线：
 
-## 全链路架构
+```mermaid
+flowchart TB
+    subgraph S1["1. 开源合规蒸馏与限速采集 (distill_pipeline.py)"]
+        A1["源语料输入 (JSONL / TSV)"] --> A2["多教师 / GLM-5.3-Flash 多句 JSON Batch 蒸馏"]
+        A2 --> A3["RPM 限速器 + 增量 JSONL 断点续传 (--resume)"]
+    end
 
+    subgraph S2["2. 数据清洗与降熵提纯"]
+        A3 --> B1["启发式清洗 (空值 / 源文照抄 / 长度比 / N-gram 复读检测)"]
+        B1 --> B2["MBR (chrF) / COMET-Kiwi 重排与低分过滤"]
+        B2 --> B3["低熵伪平行训练集 (TSV / JSONL)"]
+    end
+
+    subgraph S3["3. 深瘦模型训练与量化感知微调 (train.py)"]
+        B3 --> C1["DeepThinEncoder (10-12L, d=256, Pre-RMSNorm / RoPE / SwiGLU / DeepNorm)"]
+        C1 --> C2["三路解码器训练 (1L-SSRU / 1-Step CTC / 2-Step CTC-Refine)"]
+        C2 --> C3["Per-Channel INT8 QAT + EMA 权重平滑"]
+    end
+
+    subgraph S4["4. 词法压缩与端侧即时推理 (shortlist_and_quant.py)"]
+        C3 --> D1["词法对齐 Shortlist 构建 + INT8 量化导出"]
+        D1 --> D2["端侧 CPU batch=1 实时推理 (>1,000 tok/s, 10-20 MB)"]
+    end
 ```
-flowchart LR
-    A["单语/平行源语料"] --> B["多语言 LLM 教师生成 (N-best 采样)"]
-    B --> C["启发式清洗 + MBR / COMET-Kiwi 重排"]
-    C --> D["低熵蒸馏训练集 (Sequence-Level KD)"]
-    D --> E["深瘦 Encoder 训练 (Pre-RMSNorm + RoPE + SwiGLU + DeepNorm)"]
-    E --> F["解码器分支: 1L-SSRU / 1-Step CTC / 2-Step Refine"]
-    F --> G["QAT 量化感知微调 (FakeQuant INT8/INT4)"]
-    G --> H["词法 Shortlist 构建 + INT8 权重导出"]
-    H --> I["端侧 4 核 CPU 推理 (batch=1, >1000 tok/s)"]
 
+## `DeepThinNMT` 模型结构与解码器选型
+
+`model.py` 中的 `DeepThinNMT` 将 65% 以上的非词表参数集中到整句并行执行的深瘦编码器中，并在解码端提供三条可切换分支以覆盖不同的质量-延迟工作点：
+
+```mermaid
+flowchart TB
+    SRC["源语言 Token 序列 (src_ids)"] --> EMB["共享词表嵌入 (Vocab=16,384, d_model=256)"]
+    EMB --> ENC["DeepThinEncoder: 10-12x ThinEncoderLayer (可选每 2 层权重共享)"]
+
+    subgraph ENCDETAIL["ThinEncoderLayer 核心算子"]
+        E1["Pre-RMSNorm -> MultiHeadAttention (n_heads=8, d_head=32, RoPE)"]
+        E2["Pre-RMSNorm -> SwiGLU FFN (d_ff=512) + DeepNorm 残差缩放"]
+        E1 --> E2
+    end
+
+    ENC -.-> ENCDETAIL
+    ENC --> MEM["编码器上下文表征 H_enc (L_src x 256)"]
+
+    MEM --> B1["分支 A: 1L-SSRU + Lexical Shortlist (默认稳态)"]
+    MEM --> B2["分支 B: 1-Step CTC (极致并行吞吐)"]
+    MEM --> B3["分支 C: 2-Step CTC-Refine (并行草稿 + 条件精修)"]
+
+    B1 --> B1D["单层自回归 SSRU + Cross-Attn + Shortlist 投影 (K=64-256)"]
+    B2 --> B2D["2x 上采样投影 + 1L 双向薄层 -> CTC 折叠输出"]
+    B3 --> B3D["Step 1: CTC 并行草稿 -> Step 2: 1L 双向条件精修"]
+
+    B1D --> OUT["目标语言译文 (tgt_ids)"]
+    B2D --> OUT
+    B3D --> OUT
 ```
 
-## 架构路线对比
+### 架构路线对比
 
-| 维度 | 经典 Bergamot (Tiny/Base) | Pan 深瘦 1L-SSRU (默认) | Pan 单步 CTC | Pan 2 步极简精修 | 
-| ----- | ----- | ----- | ----- | ----- | 
-| **编码器结构** | 6L, `d=256/512`, Post-LN, ReLU | 10L, `d=256`, Pre-RMSNorm, RoPE, SwiGLU, DeepNorm | 10L, `d=256`, Pre-RMSNorm, RoPE, SwiGLU, DeepNorm | 10L, `d=256`, Pre-RMSNorm, RoPE, SwiGLU, DeepNorm | 
-| **解码器结构** | 2L SSRU (自回归) | **1L SSRU** (自回归 + KV 缓存) | 2× 上采样投影 + 1L 双向薄层 (非自回归) | 1L 双向草稿 + 1L 条件精修 (2 步) | 
-| **参数量 (`V=16k`)** | \~15–20M | **\~11.5M** (非词表 \~7.4M) | **\~11.4M** (非词表 \~7.2M) | **\~12.1M** (非词表 \~7.9M) | 
-| **INT8 体积 (`V=16k`)** | \~16–22 MB | **\~12 MB** | **\~12 MB** | **\~13 MB** | 
-| **解码串行步数** | $L_{\text{tgt}}$ 步 | $L_{\text{tgt}}$ 步 (单层极轻 GEMV) | **1 步** (整句并行 GEMM) | **2 步** (两次并行 GEMM) | 
-| **Shortlist 依赖** | 强依赖 (压缩 Softmax) | 强依赖 (`K=64–256`, 消除词表瓶颈) | 可选 (整句 GEMM 分摊词表开销) | 可选 (第 2 步可结合 Top-K 剪枝) | 
-| **长距语序重排 (如 En↔Zh)** | 强 | **强** (自回归严格建模目标端依赖) | 中等 (高度依赖蒸馏降熵) | 较强 (第 2 步修正局部漏译与重复) | 
-| **`batch=1` 4 核 CPU 定位** | 行业基线 | **质量/延迟最均衡的首选方案** | **极限低延迟 / 超高吞吐上限** | 折中探索方案 (填补 CTC 质量缺口) | 
+| 维度 | 经典 Bergamot (Tiny/Base) | Pan `1L-SSRU`（默认） | Pan `1-Step CTC` | Pan `2-Step CTC-Refine` |
+| :--- | :--- | :--- | :--- | :--- |
+| **编码器结构** | 6L, `d=256/512`, Post-LN, ReLU | 10L, `d=256`, Pre-RMSNorm, RoPE, SwiGLU, DeepNorm | 10L, `d=256`, Pre-RMSNorm, RoPE, SwiGLU, DeepNorm | 10L, `d=256`, Pre-RMSNorm, RoPE, SwiGLU, DeepNorm |
+| **解码器结构** | 2L SSRU（自回归） | **1L SSRU**（自回归 + KV 缓存） | 2× 上采样投影 + 1L 双向薄层（非自回归） | 1L 双向草稿 + 1L 条件精修（2 步） |
+| **参数量 (`V=16k`)** | ~15–20M | **11.54M**（非词表 ~7.4M） | **11.54M**（非词表 ~7.2M） | **12.33M**（非词表 ~7.9M） |
+| **预估 INT8 体积** | ~16–22 MB | **11.01 MB** | **11.01 MB** | **11.76 MB** |
+| **解码串行步数** | $L_{\text{tgt}}$ 步 | $L_{\text{tgt}}$ 步（单层极轻 GEMV） | **1 步**（整句并行 GEMM） | **2 步**（两次并行 GEMM） |
+| **Shortlist 依赖** | 强依赖 | 强依赖（`K=64–256`，消除词表瓶颈） | 可选（整句 GEMM 分摊词表开销） | 可选（第 2 步可结合 Top-K 剪枝） |
+| **长距语序重排（如 En↔Zh）** | 强 | **强**（自回归严格建模目标端依赖） | 中等（高度依赖蒸馏降熵） | 较强（第 2 步修正局部漏译与重复） |
+| **端侧 CPU 定位** | 行业基线 | **质量与延迟最均衡的首选方案** | **极限低延迟与吞吐上限** | 折中探索方案（填补 CTC 质量缺口） |
 
-> 更底层的微架构分析（GEMM vs GEMV、L2 Cache 驻留、线程同步与多步扩散为何在 4 核 CPU 上不划算）见 [docs/ARCHITECTURE.md](https://www.google.com/search?q=docs%2FARCHITECTURE.md)。
+## 沙盒 2 核 CPU 实测基准
 
-## 目录结构
+以下均为已验证的沙盒环境实测结果（未外推至 4 核）：
 
-```
-pan/
-├── README.md                    # 项目总览、架构对比与快速上手
-├── requirements.txt             # Python 依赖（PyTorch / SentencePiece / 评测工具）
-├── model.py                     # Pan 核心模型定义（DeepThinEncoder / SSRU / CTC / 2-Step）
-├── train.py                     # 训练与 QAT 入口（支持 AMP bf16/fp16、长度分桶、蒸馏数据读取）
-├── distill_pipeline.py          # LLM 教师批量生成、启发式清洗与 MBR / COMET-Kiwi 重排管线
-├── shortlist_and_quant.py       # 词法对齐 Shortlist 构建、动态 INT8 量化与多深度 batch=1 测速
-├── deep_thin_nmt_poc.py         # 单文件零依赖 PoC（合成重排收敛验证 + INT8 延迟对比）
-└── docs/
-    ├── ARCHITECTURE.md          # 深瘦编码器、CPU 微架构分析、解码器选型与蒸馏/QAT 设计
-    └── ROADMAP.md               # Phase 1–4 分阶段研发路线图（直至原生 Go/C++/WASM 引擎）
+- **测试环境**：Intel Xeon Platinum 8481C（沙盒 `2` 逻辑核，`threads=2`）、PyTorch `2.15.0+cpu`、动态 INT8 量化、`vocab=16384, d_model=256, n_heads=8, d_ff=512, dec_layers=1`、`batch=1`（`src=24 -> out=24`）、SSRU `shortlist_k=128`。
 
-```
+| Enc Layers | Decoder | 参数量 (M) | 预估 INT8 (MB) | Encoder (ms) | Decoder (ms) | 总延迟 (ms) | 吞吐 (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 6 | SSRU | 8.92 | 8.50 | 3.46 | 8.38 | 11.84 | 2,026.7 |
+| 6 | CTC | 8.92 | 8.50 | 3.53 | 2.24 | 5.76 | 4,163.7 |
+| 8 | SSRU | 10.23 | 9.76 | 4.42 | 8.57 | 13.00 | 1,846.8 |
+| 8 | CTC | 10.23 | 9.75 | 4.63 | 2.21 | 6.84 | 3,509.6 |
+| 10 | SSRU | 11.54 | 11.01 | 5.55 | 8.43 | 13.98 | 1,717.2 |
+| 10 | CTC | 11.54 | 11.01 | 5.75 | 2.26 | 8.01 | 2,996.6 |
+| 12 | SSRU | 12.85 | 12.26 | 6.81 | 8.35 | 15.16 | 1,582.7 |
+| 12 | CTC | 12.85 | 12.26 | 7.81 | 2.62 | 10.43 | 2,301.7 |
+
+### 关键组件实测结论
+
+- **跨层权重共享（`--share_enc_layers`）**：10 层 Encoder 开启每 2 层共享后，`ssru` / `ctc` 参数量由 `11.54M` 压缩至 `8.26M`（预估 INT8 `7.88 MB`）；`ctc_refine` 参数量由 `12.33M`（`11.76 MB`）压缩至 `9.05M`（`8.63 MB`）。
+- **Lexical Shortlist 离线压缩实测**（3,000 对双语 Zipf 合成语料，`top_k=24, global_top_k=48`）：Held-out Token 覆盖率 **`94.15%`**，平均句级候选表长度 `156.1 / 16384`，输出投影矩阵计算量压缩 **`105.0×`**。
+- **三路解码器 QAT 冒烟收敛实测**（`d=128, 6L Enc + 1L Dec`，合成短语重排任务）：
+  - `ssru`（含 EMA + Checkpoint 续训 + 44 层 per-channel INT8 QAT）：Loss `4.74 → 3.74`
+  - `ctc`（含 `--qat` + `--share_enc_layers`）：Loss `6.58 → 4.89`
+  - `ctc_refine`（含 `--qat` + `--bf16`）：联合 Loss `13.24 → 9.76`
+  - 三路均在 CPU 上零 NaN 稳定收敛。
 
 ## 快速上手
 
 ### 1. 环境安装
 
-```
+```bash
 pip install -r requirements.txt
-
 ```
 
-### 2. 本地 CPU 冒烟测试（验证收敛与延迟）
+### 2. 1 分钟本地 CPU 冒烟与 INT8 测速
 
-使用单文件 PoC 在本地 CPU 上完成合成语序重排（模拟 En↔Zh 短语换序）收敛验证及 `1L-SSRU` vs `1-Step CTC` 生产级尺寸 INT8 延迟对比：
+运行单文件零依赖 PoC，在本地 CPU 上验证合成短语重排收敛及 `1L-SSRU` vs `1-Step CTC` 生产尺寸 INT8 延迟：
 
-```
+```bash
 python3 deep_thin_nmt_poc.py \
   --mode both \
   --decoder compare \
@@ -87,77 +145,103 @@ python3 deep_thin_nmt_poc.py \
   --vocab_size 16384 \
   --shortlist_k 128 \
   --num_threads 4
-
 ```
 
-若使用模块化训练入口进行本地冒烟验证：
+使用模块化训练入口执行本地冒烟（含 EMA 与 QAT），并扫描 6L/8L/10L/12L 动态 INT8 延迟与 Shortlist 压缩比：
 
-```
-python3 train.py --smoke_test --decoder ssru --enc_layers 10 --dec_layers 1 --d_model 256 --d_ff 512
-
-```
-
-### 3. Colab CLI 一键 GPU 训练
-
-通过 Colab CLI 在 T4 / L4 GPU 上直接拉起训练（开启 `bf16`/`fp16` 混合精度与长度分桶）：
-
-```
-# 单文件 PoC 验证
-colab run --gpu T4 deep_thin_nmt_poc.py -- --mode both --decoder compare --bf16
-
-# 模块化正式训练（1L-SSRU）
-colab run --gpu T4 train.py -- \
+```bash
+# 模块化训练冒烟（1L-SSRU + EMA + QAT）
+python3 train.py \
+  --mode smoke \
   --decoder ssru \
-  --enc_layers 10 \
+  --enc_layers 6 \
   --dec_layers 1 \
-  --d_model 256 \
-  --d_ff 512 \
-  --batch_size 128 \
-  --bf16
+  --d_model 128 \
+  --d_ff 256 \
+  --ema \
+  --qat
 
-```
-
-### 4. 蒸馏管线与 INT8 Shortlist 多深度测速
-
-```
-# 离线验证 LLM 蒸馏全链路（生成 -> 启发式清洗 -> chrF/COMET-Kiwi MBR 重排 -> 导出 TSV/JSONL）
-python3 distill_pipeline.py --dry_run
-
-# 构建词法 Shortlist 并执行 6L/8L/10L/12L × (SSRU, CTC) 动态 INT8 batch=1 延迟扫描
+# 构建词法 Shortlist 并执行 6L/8L/10L/12L × (SSRU, CTC) 动态 INT8 batch=1 扫描
 python3 shortlist_and_quant.py \
   --mode both \
   --enc_layers 6 8 10 12 \
   --decoders ssru ctc \
   --vocab_size 16384 \
   --shortlist_k 128
-
 ```
 
-## 基准测试（实测数据）
+### 3. 多句 JSON Batch 蒸馏（OpenCode Go / Command Code / vLLM + `GLM-5.3-Flash`）
 
-> 以下区域用于记录集成测试与沙盒环境实测结果（`batch=1`，4 核 CPU，源句 24 tokens → 目标句 \~24 tokens）。
+先用离线 `--dry_run` 验证清洗、chrF-MBR 重排与 TSV/JSONL 导出闭环：
 
-测试环境：Intel Xeon Platinum 8481C（沙盒 `2` 逻辑核，`threads=2`）、PyTorch `2.15.0+cpu`、动态 INT8 量化、`vocab=16384, d_model=256, n_heads=8, d_ff=512, dec_layers=1`、`batch=1`（`src=24 -> out=24`）、SSRU `shortlist_k=128`。
+```bash
+python3 distill_pipeline.py --dry_run --batch_sentences 4 --output_jsonl work/dry_ckpt.jsonl
+```
 
-| Enc Layers | Decoder | 参数量 (M) | 预估 INT8 (MB) | Encoder (ms) | Decoder (ms) | 总延迟 (ms) | 吞吐 (tok/s) | 
-| ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | 
-| 6 | SSRU | 8.92 | 8.50 | 3.46 | 8.38 | 11.84 | 2,026.7 | 
-| 6 | CTC | 8.92 | 8.50 | 3.53 | 2.24 | 5.76 | 4,163.7 | 
-| 8 | SSRU | 10.23 | 9.76 | 4.42 | 8.57 | 13.00 | 1,846.8 | 
-| 8 | CTC | 10.23 | 9.75 | 4.63 | 2.21 | 6.84 | 3,509.6 | 
-| 10 | SSRU | 11.54 | 11.01 | 5.55 | 8.43 | 13.98 | 1,717.2 | 
-| 10 | CTC | 11.54 | 11.01 | 5.75 | 2.26 | 8.01 | 2,996.6 | 
-| 12 | SSRU | 12.85 | 12.26 | 6.81 | 8.35 | 15.16 | 1,582.7 | 
-| 12 | CTC | 12.85 | 12.26 | 7.81 | 2.62 | 10.43 | 2,301.7 | 
+生产蒸馏时，`distill_pipeline.py` 支持通过 OpenAI 兼容接口对接 **OpenCode Go**、**Command Code** 或本地 **vLLM / SGLang**，将 16 条源句打包为单次 JSON 请求以摊薄请求配额与延迟，并自动进行 RPM 限速与增量 JSONL 断点续传：
 
-* **跨层权重共享（`--share_enc_layers`）**：10 层 Encoder 开启每 2 层共享后，`ssru`/`ctc` 参数量可由 `11.54M` 压缩至 `8.26M`（预估 INT8 `7.88 MB`），`ctc_refine` 由 `12.33M`（`11.76 MB`）压缩至 `9.05M`（`8.63 MB`）。
+```bash
+export OPENAI_API_KEY="your_api_key"
 
-* **Lexical Shortlist 离线压缩实测**（3,000 对双语 Zipf 合成语料，`top_k=24, global_top_k=48`）：Held-out Token 覆盖率 `94.15%`，平均句级候选表长度 `156.1 / 16384`，输出投影矩阵计算量压缩 **`105.0×`**。
+python3 distill_pipeline.py \
+  --input data/en_monolingual.jsonl \
+  --api_base "https://your-gateway-or-vllm-endpoint/v1" \
+  --model "glm-5.3-flash" \
+  --src_lang "English" \
+  --tgt_lang "Chinese" \
+  --batch_sentences 16 \
+  --num_candidates 4 \
+  --reasoning_effort low \
+  --rpm 30 \
+  --concurrency 4 \
+  --extra_header "x-opencode-session: pan-distill-en-zh" \
+  --scorer chrf_mbr \
+  --output_tsv data/distilled_en_zh.tsv \
+  --output_jsonl work/distill_en_zh_ckpt.jsonl \
+  --resume
+```
 
-* **CPU 冒烟收敛实测**（`d=128, 6L Enc + 1L Dec`，合成短语重排任务）：`ssru`（含 EMA + Checkpoint 续训 + 44 层 per-channel INT8 QAT）Loss `4.74 → 3.74`；`ctc`（含 `--qat` + `--share_enc_layers`）Loss `6.58 → 4.89`；`ctc_refine`（含 `--qat` + `--bf16`）联合 Loss `13.24 → 9.76`，全部零 NaN 稳定收敛。
+> 若网关无需自定义 Header，可省略 `--extra_header`；若需更高质量估计，安装 `unbabel-comet` 后将 `--scorer` 切换为 `comet_kiwi` 或 `hybrid`。进程中断后重复执行上述命令，`--resume` 会自动跳过 `--output_jsonl` 中已完成的 `sample_id`。
 
-## 文档导航
+### 4. Colab CLI 一键 GPU 训练
 
-* 深度架构与硬件微架构分析：[docs/ARCHITECTURE.md](https://www.google.com/search?q=docs%2FARCHITECTURE.md)
+使用 `colab run --gpu T4` 在云端 GPU 上直接启动蒸馏语料正式训练（默认启用 CUDA AMP，支持 EMA、QAT 与周期性 Checkpoint 保存）：
 
-* 分阶段研发路线图（Phase 1–4）：[docs/ROADMAP.md](https://www.google.com/search?q=docs%2FROADMAP.md)
+```bash
+colab run --gpu T4 train.py -- \
+  --mode train \
+  --train_data data/distilled_en_zh.tsv \
+  --decoder ssru \
+  --enc_layers 10 \
+  --dec_layers 1 \
+  --d_model 256 \
+  --d_ff 512 \
+  --batch_size 128 \
+  --epochs 10 \
+  --ema \
+  --qat \
+  --save_dir checkpoints/pan_10l_ssru
+```
+
+## 目录结构
+
+```text
+pan/
+├── README.md                    # 项目总览、架构图、实测基准与快速上手
+├── AGENT.md                     # 面向 AI 编程助手的仓库约定、命令与协作指南
+├── requirements.txt             # Python 依赖（PyTorch / SentencePiece / 评测工具）
+├── model.py                     # DeepThinNMT 核心实现（ThinEncoderLayer / SSRU / CTC / 2-Step / QATLinear）
+├── train.py                     # 训练与 QAT 入口（AMP、长度分桶、EMA、Checkpoint 续训）
+├── distill_pipeline.py          # OpenAI 兼容多句 JSON Batch 蒸馏、RPM 限速、断点续传与 MBR/COMET-Kiwi 重排
+├── shortlist_and_quant.py       # 词法对齐 Shortlist 构建、动态 INT8 量化与多深度 batch=1 测速
+├── deep_thin_nmt_poc.py         # 单文件零依赖 PoC（合成重排收敛验证 + INT8 延迟对比）
+└── docs/
+    ├── ARCHITECTURE.md          # 深瘦编码器、CPU 微架构分析、解码器选型与蒸馏/QAT 设计
+    └── ROADMAP.md               # Phase 1–4 分阶段研发路线图（直至原生 Go/C++/WASM 引擎）
+```
+
+## 延伸文档与协作
+
+- **深度架构与硬件微架构分析**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 详述 GEMM vs GEMV、L2 Cache 驻留、4 核 CPU 线程同步开销及为何放弃多步扩散解码。
+- **分阶段研发路线图（Phase 1–4）**：[docs/ROADMAP.md](docs/ROADMAP.md) — 从 PyTorch 验证、大规模开源蒸馏到原生 Go/C++/WASM 端侧推理引擎的里程碑规划。
+- **AI 协作与开发约定**：[AGENT.md](AGENT.md) — 供 Coding Agent 快速掌握仓库模块职责、验证命令与修改约束。
